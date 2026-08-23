@@ -6,14 +6,27 @@ import ctypes
 import os
 import sys
 
-if getattr(sys, 'frozen', False):
-    # Running as Nuitka compiled binary
-    # For --onefile, sys._MEIPASS points to the extraction directory
-    # For --standalone, it points to the app directory
-    if hasattr(sys, '_MEIPASS'):
-        _base_path = sys._MEIPASS
-    else:
+if getattr(sys, 'frozen', False) or '__compiled__' in globals():
+    # Running as Nuitka compiled binary. Nuitka does not set sys.frozen
+    # (that's a PyInstaller convention) - it exposes __compiled__ instead.
+    # sys.argv[0] is deliberately kept as the original onefile exe's own
+    # path (e.g. dist\opc_da2ua.exe) for user-facing consistency, even
+    # though onefile mode actually re-execs from a temp extraction dir -
+    # so it cannot be used to find bundled data files there. Nuitka
+    # instead exposes the real running binary's directory as the builtin
+    # __nuitka_binary_dir (works for both --standalone and --onefile).
+    try:
+        _base_path = __nuitka_binary_dir
+    except NameError:
         _base_path = os.path.dirname(os.path.abspath(sys.argv[0]))
+
+    # asyncua is bundled as plain (uncompiled) source data rather than
+    # compiled by Nuitka, so it isn't reachable through Nuitka's own
+    # frozen-module import mechanism. Nuitka extracts bundled data files
+    # next to the program but does not add that directory to sys.path,
+    # so the normal filesystem import machinery needs it added explicitly.
+    if _base_path not in sys.path:
+        sys.path.insert(0, _base_path)
 
     # Find PyQt5 and Qt directories - try multiple possible locations
     _qt_dir = None

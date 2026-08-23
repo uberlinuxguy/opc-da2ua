@@ -1,6 +1,6 @@
 # Build script for OPC DA→UA Gateway (32-bit Python 3.12)
 # Uses Python 3.12-32 + PyQt5 (Qt 5.15) + asyncua 2.x + OpenOPC-DA
-# Creates a standalone Windows executable using Nuitka
+# Creates a single-file Windows executable using Nuitka (--onefile)
 
 $ErrorActionPreference = "Stop"
 
@@ -66,7 +66,7 @@ Write-Host "[2/4] Setting up virtual environment..." -ForegroundColor Yellow
 if ($Clean) {
     Write-Host "  Removing existing venv..." -ForegroundColor Gray
     Remove-Item -Recurse -Force $VENV_DIR -ErrorAction SilentlyContinue
-    $clean_dirs = @("dist", "build", "opc_da2ua.build", "opc_da2ua.dist")
+    $clean_dirs = @("dist", "build", "opc_da2ua.build", "opc_da2ua.dist", "opc_da2ua.onefile-build")
     foreach ($dir in $clean_dirs) {
         if (Test-Path $dir) {
             Write-Host "  Removing $dir..." -ForegroundColor Gray
@@ -132,30 +132,114 @@ Write-Host ""
 Write-Host "[4/4] Building with Nuitka..." -ForegroundColor Yellow
 Write-Host ""
 
-& $PYTHON_EXE -m nuitka `
-    --standalone `
-    --output-dir=dist `
-    --output-filename=opc_da2ua.exe `
-    --include-package=PyQt5 `
-    --include-package=asyncua `
-    --nofollow-import-to=asyncua.server.standard_address_space `
-    --nofollow-import-to=asyncua.ua.uaprotocol_auto `
-    --nofollow-import-to=asyncua.ua.object_ids `
-    --include-data-files="venv/Lib/site-packages/asyncua/ua/uaprotocol_auto.py=asyncua/ua/uaprotocol_auto.py" `
-    --include-data-files="venv/Lib/site-packages/asyncua/ua/object_ids.py=asyncua/ua/object_ids.py" `
-    --include-data-files="venv/Lib/site-packages/asyncua/server/standard_address_space/__init__.py=asyncua/server/standard_address_space/__init__.py" `
-    --include-data-files="venv/Lib/site-packages/asyncua/server/standard_address_space/standard_address_space.py=asyncua/server/standard_address_space/standard_address_space.py" `
-    --include-data-files="venv/Lib/site-packages/asyncua/server/standard_address_space/standard_address_space_services.py=asyncua/server/standard_address_space/standard_address_space_services.py" `
-    --include-package=OpenOPC `
-    --include-package=cryptography `
-    --include-package=win32com `
-    --include-module=pythoncom `
-    --include-module=pywintypes `
-    --include-module=win32api `
-    --include-module=win32con `
-    --enable-plugin=pyqt5 `
-    --show-scons `
-    opc_da2ua.py
+# asyncua's whole tree is shipped as plain (uncompiled) source rather than
+# compiled by Nuitka. Two of its files (object_ids.py, uaprotocol_auto.py)
+# are huge auto-generated modules that make Nuitka's own optimizer run out
+# of memory, and mixing a compiled asyncua package with a few excluded
+# submodules breaks imports in onefile mode (the compiled parent package's
+# synthetic __path__ can't locate real sibling source files after onefile
+# extraction). Shipping the whole package as data sidesteps both problems:
+# nothing under asyncua is ever compiled, so it loads via normal filesystem
+# imports end to end. --include-data-dir only copies non-code files, so
+# every .py file needs its own explicit --include-data-files entry.
+$asyncuaSrcDir = "venv/Lib/site-packages/asyncua"
+$asyncuaDataFileArgs = Get-ChildItem -Path $asyncuaSrcDir -Recurse -Filter "*.py" | ForEach-Object {
+    $relPath = $_.FullName.Substring((Resolve-Path $asyncuaSrcDir).Path.Length + 1) -replace '\\', '/'
+    "--include-data-files=$asyncuaSrcDir/${relPath}=asyncua/$relPath"
+}
+
+# asyncua/__init__.py reads its own version via importlib.metadata, which
+# needs the package's *.dist-info directory alongside it - not just the
+# source tree - or it raises PackageNotFoundError at import time.
+$asyncuaDistInfo = Get-ChildItem -Path "venv/Lib/site-packages" -Directory -Filter "asyncua-*.dist-info" | Select-Object -First 1
+
+$nuitkaArgs = @(
+    "--onefile"
+    "--assume-yes-for-downloads"
+    "--output-dir=dist"
+    "--output-filename=opc_da2ua.exe"
+    "--include-package=PyQt5"
+    "--nofollow-import-to=asyncua"
+    "--include-data-dir=$asyncuaSrcDir=asyncua"
+    "--include-data-dir=venv/Lib/site-packages/$($asyncuaDistInfo.Name)=$($asyncuaDistInfo.Name)"
+) + $asyncuaDataFileArgs + @(
+    # asyncua's own runtime dependencies (per its METADATA Requires-Dist).
+    # Since asyncua itself is excluded from compilation, Nuitka's static
+    # import analysis never sees these imports, so they must be listed
+    # explicitly or they silently go missing from the onefile bundle.
+    "--include-package=aiosqlite"
+    "--include-package=anyio"
+    "--include-package=dateutil"
+    "--include-package=pytz"
+    "--include-package=sortedcontainers"
+    "--include-package=OpenSSL"
+    "--include-module=typing_extensions"
+    # Standard library modules asyncua's source imports directly. Nuitka
+    # only bundles stdlib modules it can see referenced from compiled
+    # code, so these are invisible to it the same way the third-party
+    # dependencies above are, and go missing one at a time otherwise
+    # (found by scanning every top-level import across the asyncua
+    # source tree, minus wait_for2 and IPython which are guarded behind
+    # a Python-version check and a try/except respectively).
+    # (binascii, itertools, math are C builtins baked into the interpreter
+    # itself - no file on disk, so they're always available and must NOT
+    # be passed to --include-module: Nuitka's own locateModule() returns
+    # a None filename for them, which crashes scanPluginSinglePath().)
+    "--include-module=abc"
+    "--include-module=argparse"
+    "--include-module=base64"
+    "--include-module=code"
+    "--include-package=collections"
+    "--include-package=concurrent"
+    "--include-module=contextvars"
+    "--include-module=copy"
+    "--include-module=dataclasses"
+    "--include-module=enum"
+    "--include-module=functools"
+    "--include-module=hashlib"
+    "--include-module=inspect"
+    "--include-module=io"
+    "--include-module=keyword"
+    "--include-module=pathlib"
+    "--include-module=pickle"
+    "--include-package=re"
+    "--include-module=socket"
+    "--include-module=types"
+    "--include-module=typing"
+    "--include-package=urllib"
+    "--include-module=uuid"
+    "--include-module=shelve"
+    "--include-package=sqlite3"
+    "--include-module=struct"
+    "--include-package=xml"
+    "--include-package=OpenOPC"
+    "--include-package=cryptography"
+    "--include-package=win32com"
+    "--include-module=pythoncom"
+    "--include-module=pywintypes"
+    "--include-module=win32api"
+    "--include-module=win32con"
+    "--enable-plugin=pyqt5"
+    "--show-scons"
+    "opc_da2ua.py"
+)
+
+# Nuitka writes normal progress/info messages to stderr. If this script's
+# output is piped or redirected (logging, CI, etc.), PowerShell wraps those
+# stderr lines as ErrorRecords, and $ErrorActionPreference = "Stop" would
+# then abort the build on the very first one. Relax it for just this call
+# and rely on the actual process exit code instead.
+$prevErrorActionPreference = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+
+& $PYTHON_EXE -m nuitka @nuitkaArgs
+$nuitka_exit_code = $LASTEXITCODE
+$ErrorActionPreference = $prevErrorActionPreference
+
+if ($nuitka_exit_code -ne 0) {
+    Write-Host ""
+    Write-Host "  Nuitka exited with code $nuitka_exit_code" -ForegroundColor Red
+}
 
 # ------------------------------------------------------------------
 # Results
@@ -163,16 +247,14 @@ Write-Host ""
 Write-Host ""
 Write-Host "========================================" -ForegroundColor Cyan
 
-$exe_path = "dist\opc_da2ua.dist\opc_da2ua.exe"
+$exe_path = "dist\opc_da2ua.exe"
 if (Test-Path $exe_path) {
     Write-Host "  BUILD SUCCESSFUL!" -ForegroundColor Green
     Write-Host "========================================" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "Output: $exe_path" -ForegroundColor Cyan
-    
-    $files = Get-ChildItem -Path "dist\opc_da2ua.dist" -Recurse -File
-    $size = [math]::Round(($files | Measure-Object -Property Length -Sum).Sum / 1MB, 2)
-    Write-Host "Files: $($files.Count)" -ForegroundColor Yellow
+
+    $size = [math]::Round((Get-Item $exe_path).Length / 1MB, 2)
     Write-Host "Size: ${size} MB" -ForegroundColor Yellow
     Write-Host ""
     Write-Host "This executable is compatible with:" -ForegroundColor Green
@@ -181,8 +263,9 @@ if (Test-Path $exe_path) {
     Write-Host "  - Windows 10 / 11" -ForegroundColor White
     Write-Host "  - Windows Server 2016 / 2019 / 2022" -ForegroundColor White
     Write-Host ""
-    Write-Host "To deploy, copy the entire 'dist\opc_da2ua.dist' folder" -ForegroundColor Cyan
-    Write-Host "to the target machine and run opc_da2ua.exe" -ForegroundColor Cyan
+    Write-Host "To deploy, copy just 'opc_da2ua.exe' to the target machine" -ForegroundColor Cyan
+    Write-Host "and run it. On first launch it unpacks to a temp folder," -ForegroundColor Cyan
+    Write-Host "so allow a few extra seconds of startup time." -ForegroundColor Cyan
 } else {
     Write-Host "  BUILD FAILED!" -ForegroundColor Red
     Write-Host "========================================" -ForegroundColor Cyan
