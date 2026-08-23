@@ -8,4 +8,4 @@ venv*
 gateway.log
 gateway_prefs.json
 tags.csv
-
+.claude/
