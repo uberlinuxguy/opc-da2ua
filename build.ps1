@@ -46,7 +46,7 @@ if (-not $python312_exe) {
     Write-Host "ERROR: 32-bit Python 3.12 not found on this system." -ForegroundColor Red
     Write-Host ""
     Write-Host "Please install 32-bit Python 3.12 from:" -ForegroundColor Yellow
-    Write-Host "  https://www.python.org/downloads/windows/" -ForegroundColor Cyan
+    Write-Host "  https://www.python.org/ftp/python/3.12.10/python-3.12.10.exe" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "IMPORTANT: Select 'Install for all users' and check" -ForegroundColor Yellow
     Write-Host "'Add Python 3.12 to PATH' during installation." -ForegroundColor Yellow
