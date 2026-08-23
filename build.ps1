@@ -33,11 +33,18 @@ $python312_paths = @(
     "C:\Program Files (x86)\Python312-32\python.exe"
 )
 
+# CI (or any environment that installs Python to a non-standard location) can
+# point directly at the interpreter via PYTHON312_32_EXE instead of relying
+# on the hardcoded install paths above.
 $python312_exe = $null
-foreach ($p in $python312_paths) {
-    if (Test-Path $p) {
-        $python312_exe = $p
-        break
+if ($env:PYTHON312_32_EXE -and (Test-Path $env:PYTHON312_32_EXE)) {
+    $python312_exe = $env:PYTHON312_32_EXE
+} else {
+    foreach ($p in $python312_paths) {
+        if (Test-Path $p) {
+            $python312_exe = $p
+            break
+        }
     }
 }
 

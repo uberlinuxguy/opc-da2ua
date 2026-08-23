@@ -1,0 +1,50 @@
+name: Build
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up 32-bit Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x86"
+
+      - name: Point build script at the CI-installed interpreter
+        shell: pwsh
+        run: echo "PYTHON312_32_EXE=$env:pythonLocation\python.exe" >> $env:GITHUB_ENV
+
+      - name: Run build
+        shell: pwsh
+        run: .\build.ps1
+
+      - name: Verify build output
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist\opc_da2ua.exe")) {
+            throw "Build did not produce dist\opc_da2ua.exe"
+          }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opc_da2ua-${{ github.ref_name }}
+          path: dist/opc_da2ua.exe
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${{ github.ref_name }}" "dist/opc_da2ua.exe" --title "${{ github.ref_name }}" --generate-notes
