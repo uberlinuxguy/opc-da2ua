@@ -197,6 +197,11 @@ async_loop = None
 ua_server_global = None  # Global reference to the asyncua Server for batch writes
 da_written_values = {}  # Shared dict: nodeid -> value, updated by DA worker to suppress echo writes
 _node_variant_types = {}  # nodeid -> VariantType, cached to skip _guess_type() per write
+# Serializes UA writes (which trigger asyncua's datachange_callback -> copy.deepcopy)
+# against the background GC thread's gc.collect()/gc.get_objects() walks. The two
+# racing on the event loop thread vs. the executor thread is what causes the
+# intermittent "tupleobject.c: bad argument to internal function" SystemError.
+_gc_deepcopy_lock = threading.Lock()
 CERT_FILE = "server_cert.pem"
 KEY_FILE = "server_key.pem"
 
@@ -528,8 +533,15 @@ async def _da_write_ua(node, val):
     This runs inside the async loop so the write and the da_written_values
     update happen atomically from the monitor's perspective.
     """
-    await node.write_value(val)
+    async with _gc_pause:
+        await node.write_value(val)
     da_written_values[node.nodeid] = (val, time.monotonic())
+
+
+async def _write_value_locked(node, value):
+    """write_value() wrapped so it can't overlap with the background GC pass."""
+    async with _gc_pause:
+        await node.write_value(value)
 
 
 async def _da_write_ua_batch_impl(ua_server, write_list):
@@ -537,7 +549,8 @@ async def _da_write_ua_batch_impl(ua_server, write_list):
     for node, val in write_list:
         nid = node.nodeid
         try:
-            await node.write_value(val)
+            async with _gc_pause:
+                await node.write_value(val)
         except Exception as e:
             logger.debug(f"Batch write error for {nid}: {e}")
         da_written_values[nid] = (val, time.monotonic())
@@ -573,7 +586,8 @@ async def _da_write_ua_batch_direct_impl(ua_server, write_list):
                     vtype = ua.Variant(val).VariantType
                 _node_variant_types[nid] = vtype
             dv = ua.DataValue(ua.Variant(val, vtype))
-            status = await aspace.write_attribute_value(nid, ua.AttributeIds.Value, dv)
+            async with _gc_pause:
+                status = await aspace.write_attribute_value(nid, ua.AttributeIds.Value, dv)
             if not status.is_good():
                 logger.warning(f"UA write rejected for {nid}: {status}")
         except Exception as e:
@@ -759,6 +773,29 @@ async def _reap_idle_sessions(ua_server):
         logger.debug(f"Session reap error: {e}")
 
 
+class _AsyncLockBridge:
+    """Lets event-loop coroutines wait on a threading.Lock without blocking the loop.
+
+    _gc_deepcopy_lock is shared with a real OS thread (the GC executor), so it must
+    stay a threading.Lock rather than an asyncio.Lock. Polling with a non-blocking
+    acquire + asyncio.sleep keeps the wait cooperative instead of freezing the loop.
+    """
+
+    def __init__(self, lock):
+        self._lock = lock
+
+    async def __aenter__(self):
+        while not self._lock.acquire(blocking=False):
+            await asyncio.sleep(0.001)
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self._lock.release()
+
+
+_gc_pause = _AsyncLockBridge(_gc_deepcopy_lock)
+
+
 async def _async_gc_loop(stop_event):
     """Periodically run GC from within the async event loop.
 
@@ -782,10 +819,13 @@ async def _async_gc_loop(stop_event):
             # and the object census are synchronous and can take well over a
             # second with 100k+ live objects; running them on the event loop
             # thread stalls it and causes UA client sessions to time out.
-            counts_before = await loop.run_in_executor(None, _count_objects_by_type)
-            n1 = await loop.run_in_executor(None, gc.collect)
-            n2 = await loop.run_in_executor(None, gc.collect)
-            n3 = await loop.run_in_executor(None, gc.collect)
+            # Each call takes _gc_deepcopy_lock so it can't overlap with a UA
+            # write's copy.deepcopy() on the event loop thread (see that lock's
+            # definition for why the overlap is unsafe).
+            counts_before = await loop.run_in_executor(None, _count_objects_by_type_locked)
+            n1 = await loop.run_in_executor(None, _gc_collect_locked)
+            n2 = await loop.run_in_executor(None, _gc_collect_locked)
+            n3 = await loop.run_in_executor(None, _gc_collect_locked)
             total = n1 + n2 + n3
             mem_after = get_memory_usage_mb()
             if mem_before is not None and mem_after is not None:
@@ -797,7 +837,7 @@ async def _async_gc_loop(stop_event):
                 logger.log(VERBOSE, "Async GC: collected %d objects (psutil unavailable)" % total)
 
             # Track object count growth for leak diagnosis
-            counts_after = await loop.run_in_executor(None, _count_objects_by_type)
+            counts_after = await loop.run_in_executor(None, _count_objects_by_type_locked)
             growing = []
             for tname in counts_after:
                 before = prev_counts.get(tname, 0)
@@ -858,6 +898,18 @@ def _count_objects_by_type():
         except (TypeError, ReferenceError):
             pass
     return counts
+
+
+def _gc_collect_locked():
+    """gc.collect(), run on the executor thread, mutually exclusive with UA writes."""
+    with _gc_deepcopy_lock:
+        return gc.collect()
+
+
+def _count_objects_by_type_locked():
+    """_count_objects_by_type(), mutually exclusive with UA writes (see above)."""
+    with _gc_deepcopy_lock:
+        return _count_objects_by_type()
 
 
 def load_csv(path):
@@ -1049,7 +1101,7 @@ def _opc_da_worker_loop(server_name, tags, ua_variables, ua_status_node, server_
         if async_loop:
             try:
                 asyncio.run_coroutine_threadsafe(
-                    ua_status_node.write_value(value), async_loop
+                    _write_value_locked(ua_status_node, value), async_loop
                 )
             except Exception as e:
                 logger.warning(f"[{server_name}] status update error: {e}")
